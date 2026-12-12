@@ -23,8 +23,6 @@ BGE.rowByDisplayName = {}
 BGE.rowByBaseName = {}
 BGE._scoreboardSeeded = false
 BGE._scoreboardEnemyCount = nil
-BGE._scoreboardFriendlyCount = nil
-BGE._scoreboardDuplicateCount = nil
 BGE._populateWarningPrinted = false
 BGE._populateWarningToken = 0
 BGE._scoreboardSort = nil
@@ -88,6 +86,8 @@ local function SafeToString(v)
 end
 
 local function SafeNonEmptyString(v)
+    -- tostring(nil) would give every missing GUID the same literal key.
+    if type(v) == "nil" or IsSecretValue(v) then return nil end
     local s = SafeToString(v)
     if type(s) ~= "string" then return nil end
     local okLen, n = pcall(string.len, s)
@@ -907,16 +907,55 @@ local function UpdateRoleDisplay(row)
     UpdateSpecTextDisplay(row)
 end
 
+-- Only read the scoreboard during confirmed preparation. Timer callbacks
+-- and nameplate updates can still run after the gates open.
+local function IsScoreboardPreparation()
+    if BGE._gatesOpened or not (C_PvP and C_PvP.GetActiveMatchState and Enum and Enum.PvPMatchState) then
+        return false
+    end
+    local ok, state = pcall(C_PvP.GetActiveMatchState)
+    return ok and SafeNumber(state) ~= nil
+        and (state == Enum.PvPMatchState.Waiting or state == Enum.PvPMatchState.StartUp)
+end
+
+local function ScoreByGuid(guid)
+    if not guid or not C_PvP or not C_PvP.GetScoreInfoByPlayerGuid then return end
+    local ok, info = pcall(C_PvP.GetScoreInfoByPlayerGuid, guid)
+    if ok and type(info) == "table" and not IsSecretValue(info) then return info end
+end
+
+local function DisplaySpec(value)
+    if IsSecretValue(value) then return value end
+    if type(value) == "string" and value ~= "" and value ~= "-" then return value end
+end
+
+local function ScoreSpec(info, scoreIndex, guid)
+    local spec = DisplaySpec(info.talentSpec)
+    if type(spec) ~= "nil" then return spec end
+    local byGuid = ScoreByGuid(guid)
+    if byGuid then
+        spec = DisplaySpec(byGuid.talentSpec)
+        if type(spec) ~= "nil" then return spec end
+    end
+    if scoreIndex and _G.GetBattlefieldScore then
+        local ok, first, second = pcall(function()
+            return select(16, _G.GetBattlefieldScore(scoreIndex))
+        end)
+        if ok then
+            if type(first) == "string" then spec = DisplaySpec(first) end
+            if type(spec) == "nil" and type(second) == "string" then spec = DisplaySpec(second) end
+        end
+    end
+    return spec
+end
+
 local function ScoreboardRoleForUnit(unit)
-    if not unit or not _G.C_PvP or not _G.C_PvP.GetScoreInfoByPlayerGuid then return nil, nil end
-
-    local guid = SafeUnitGUID(unit)
-    if not guid then return nil, nil end
-
-    local okInfo, info = pcall(_G.C_PvP.GetScoreInfoByPlayerGuid, guid)
+    if not IsScoreboardPreparation() then return nil, nil end
+    local info = ScoreByGuid(SafeUnitGUID(unit))
+    if not info then return nil, nil end
 
     local classToken = SafeNonEmptyString(info.classToken)
-    local specName = SafeNonEmptyString(info.talentSpec)
+    local specName = DisplaySpec(info.talentSpec)
     local assignedRole = ScoreboardRoleToRole(info.roleAssigned)
     local specRole = RoleFromSpecName(specName, classToken)
     local role = assignedRole or specRole
@@ -1545,7 +1584,7 @@ function BGE:PrimeRosterSlots()
 end
 
 function BGE:RequestScoreboardData()
-    if _G.RequestBattlefieldScoreData then
+    if IsScoreboardPreparation() and _G.RequestBattlefieldScoreData then
         pcall(_G.RequestBattlefieldScoreData)
     end
 end
@@ -1607,55 +1646,11 @@ function BGE:ApplyScoreboardRosterRow(row, info, rowIndex, scoreIndex)
         if gender and gender <= 0 then gender = nil end
     end
 
-    local specDisplay = nil
-    local specName = nil
-
-    if type(info.talentSpec) ~= "nil" then
-        if IsSecretValue(info.talentSpec) then
-            -- Secret display values can be printed/passed to FontStrings, but cannot be safely compared.
-            specDisplay = info.talentSpec
-
-            if _G.scrubsecretvalues then
-                local ok, clean = pcall(_G.scrubsecretvalues, info.talentSpec)
-                if ok then
-                    specName = SafeNonEmptyString(clean)
-                    if specName and type(specDisplay) == "nil" then
-                        specDisplay = specName
-                    end
-                end
-            end
-        else
-            specName = SafeNonEmptyString(info.talentSpec)
-            specDisplay = specName
-        end
-    end
-
-	if not specName and _G.GetBattlefieldScore then
-		scoreIndex = tonumber(SafeToString(scoreIndex))
-		if scoreIndex then
-			local okLegacy, legacySpec16, legacySpec17 = pcall(function()
-				local _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, talentSpec, maybeTalentSpec = _G.GetBattlefieldScore(scoreIndex)
-				return talentSpec, maybeTalentSpec
-			end)
-			if okLegacy then
-				local legacySpec = SafeNonEmptyString(legacySpec16) or SafeNonEmptyString(legacySpec17)
-                if legacySpec then
-                    specName = legacySpec
-                    if type(specDisplay) == "nil" then
-                        specDisplay = legacySpec
-                    end
-                end
-			end
-		end
-	end
-
-    local specRole = RoleFromSpecName(specName, classToken)
-	local assignedRole = ScoreboardRoleToRole(info.roleAssigned)
-	local role = specRole or assignedRole
+    local specDisplay = ScoreSpec(info, scoreIndex, guid)
+    local role = RoleFromSpecName(specDisplay, classToken) or ScoreboardRoleToRole(info.roleAssigned)
     local sameIdentity =
         (guid and row.guid == guid)
-        or (keyFull and (row.displayName == keyFull or row.fullName == keyFull))
-        or (keyBase and row.name == keyBase)
+        or (not (guid and row.guid) and keyFull and row.displayName == keyFull)
 
     if row.unit then
         local activeClass = select(2, SafeUnitClass(row.unit))
@@ -1809,10 +1804,7 @@ end
 function BGE:SeedRosterFromScoreboard()
     if not GetSetting("bgeEnabled", true) then return end
     if not IsInPVPInstance() then return end
-    if self:IsMatchStarted() then return end
-
-    self._scoreboardFriendlyCount = 0
-    self._scoreboardDuplicateCount = 0
+    if not IsScoreboardPreparation() then return end
 
     if not (_G.C_PvP and _G.C_PvP.GetScoreInfo and _G.GetNumBattlefieldScores) then return end
     if self._scoreboardReasserting then return end
@@ -1824,57 +1816,27 @@ function BGE:SeedRosterFromScoreboard()
     local enemyFaction = GetEnemyFactionIndex()
     if enemyFaction == nil then return end
 
-
     local okCount, count = pcall(_G.GetNumBattlefieldScores)
     count = okCount and tonumber(SafeToString(count)) or 0
     if count <= 0 then return end
 
     local enemies = {}
-    local friendlyCount = 0
-    local duplicateCount = 0
     local enemyKeys = {}
-    local friendlyKeys = {}
 
     for i = 1, count do
         local okInfo, info = pcall(_G.C_PvP.GetScoreInfo, i)
-        if okInfo and type(info) == "table" then
-            local faction = NormalizeFactionIndex(info.faction)
-
-			if faction == enemyFaction and type(info.name) ~= "nil" then
-                local keyFull, keyBase = SafeNameKeysFromRaw(info.name)
-                local key = SafeNonEmptyString(info.guid) or keyFull or keyBase
-
-                if key then
-                    if enemyKeys[key] then
-                        duplicateCount = duplicateCount + 1
-                    else
-                        enemyKeys[key] = true
-                    end
-                end
-
-				enemies[#enemies + 1] = {
-					info = info,
-					scoreIndex = i,
-				}
-            elseif faction == friendlyFaction and type(info.name) ~= "nil" then
-                friendlyCount = friendlyCount + 1
-
-                local keyFull, keyBase = SafeNameKeysFromRaw(info.name)
-                local key = SafeNonEmptyString(info.guid) or keyFull or keyBase
-
-                if key then
-                    if friendlyKeys[key] then
-                        duplicateCount = duplicateCount + 1
-                    else
-                        friendlyKeys[key] = true
-                    end
-                end
-			end
+        if okInfo and type(info) == "table"
+            and NormalizeFactionIndex(info.faction) == enemyFaction
+            and RawNameUsableForDisplay(info.name) then
+            -- Keep realm suffixes. Display-only names without a readable GUID
+            -- have no safe key, so leave those rows separate.
+            local key = SafeNonEmptyString(info.guid) or SafeNameKeysFromRaw(info.name)
+            if not key or not enemyKeys[key] then
+                if key then enemyKeys[key] = true end
+                enemies[#enemies + 1] = { info = info, scoreIndex = i }
+            end
         end
     end
-
-    self._scoreboardFriendlyCount = friendlyCount
-    self._scoreboardDuplicateCount = duplicateCount
 
     local enemyCount = #enemies
     if enemyCount <= 0 then return end
@@ -1892,7 +1854,7 @@ function BGE:SeedRosterFromScoreboard()
 		if row and enemy then
 			self:ApplyScoreboardRosterRow(row, enemy.info, i, enemy.scoreIndex)
             if row.role then roleCount = roleCount + 1 end
-            if row.specName then specCount = specCount + 1 end
+            if type(row.specName) ~= "nil" then specCount = specCount + 1 end
 		end
 	end
 
@@ -1924,12 +1886,7 @@ function BGE:CheckGatePopulateWarning()
     if not GetSetting("bgeEnabled", true) then return end
     if not IsInPVPInstance() then return end
 
-    local stillStartUp = false
-    if C_PvP and C_PvP.GetActiveMatchState and Enum and Enum.PvPMatchState then
-        local ok, state = pcall(C_PvP.GetActiveMatchState)
-        stillStartUp = ok and state == Enum.PvPMatchState.StartUp
-    end
-    if not stillStartUp then return end
+    if not IsScoreboardPreparation() then return end
 
     self:UpdateMatchState()
     self:SeedRosterFromScoreboard()
@@ -1937,16 +1894,8 @@ function BGE:CheckGatePopulateWarning()
     self:UpdateRowVisibilities()
 
     local expected = tonumber(self:ResolveExpectedRows()) or 10
-    local friendly = tonumber(self._scoreboardFriendlyCount) or 0
-
-    if friendly < expected then
-        self._populateWarningPrinted = true
-        print("|cffb69e86[Rated Stats]|r Could not populate as friendly team did not fill scoreboard.")
-        return
-    end
-
-    local have = tonumber(self._scoreboardEnemyCount) or 0
-    local duplicate = (tonumber(self._scoreboardDuplicateCount) or 0) > 0
+    -- Friendly slots can be empty even when every enemy is visible.
+    local duplicate = false
     local populated = 0
     local seenKeys = {}
 
@@ -1970,7 +1919,7 @@ function BGE:CheckGatePopulateWarning()
         end
     end
 
-    if duplicate or populated < expected or have < expected then
+    if duplicate or populated < expected then
         self._populateWarningPrinted = true
         print("|cffb69e86[Rated Stats]|r Open scoreboard to populate players.")
     end
@@ -2149,8 +2098,6 @@ end
 function BGE:ClearAllRows()
     self._scoreboardSeeded = false
     self._scoreboardEnemyCount = nil
-    self._scoreboardFriendlyCount = nil
-    self._scoreboardDuplicateCount = nil
     self._populateWarningPrinted = false
     self._populateWarningToken = (self._populateWarningToken or 0) + 1
     self._debugPrintedSpecs = nil
@@ -2168,20 +2115,25 @@ function BGE:MarkRowMappings(row)
 
     if row.guid then
         local old = self.rowByGuid[row.guid]
-        if old and old ~= row then self:ReleaseRow(old) end
+        if old and old ~= row and old.guid == row.guid then self:ReleaseRow(old) end
         self.rowByGuid[row.guid] = row
     end
 
     if row.displayName then
         local old = self.rowByDisplayName[row.displayName]
-        if old and old ~= row then self:ReleaseRow(old) end
+        if old and old ~= row and old.displayName == row.displayName then self:ReleaseRow(old) end
         self.rowByDisplayName[row.displayName] = row
     end
 
     if row.name then
         local old = self.rowByBaseName[row.name]
-        if old and old ~= row then self:ReleaseRow(old) end
-        self.rowByBaseName[row.name] = row
+        -- A short name can belong to several realms. Keep both rows and
+        -- disable short-name lookup for that name until the roster resets.
+        if old == nil or old == row then
+            self.rowByBaseName[row.name] = row
+        else
+            self.rowByBaseName[row.name] = false
+        end
     end
 end
 
@@ -2225,7 +2177,9 @@ function BGE:UpdateIdentity(row, unit)
 
     local role, specName = ScoreboardRoleForUnit(unit)
     if role then row.role = role end
-    if specName then row.specName = specName end
+    if type(specName) ~= "nil" and (type(row.specName) == "nil" or not IsSecretValue(specName)) then
+        row.specName = specName
+    end
 
     local hasKeyIdentity = guid or keyFull or keyBase
 
@@ -2971,8 +2925,6 @@ function BGE:UpdateMatchState()
         self._matchStarted = false
         self._oorEnabled = false
         self._enteredBGAt = nil
-        self._scoreboardFriendlyCount = nil
-        self._scoreboardDuplicateCount = nil
         self._populateWarningPrinted = false
         self._populateWarningToken = (self._populateWarningToken or 0) + 1
         return
@@ -3555,7 +3507,7 @@ CreateMainFrame = function()
     local y = GetSetting("bgeY", 0)
 
     f:SetPoint(p, UIParent, rp, x, y)
-    f:SetFrameStrata("HIGH")
+    f:SetFrameStrata("MEDIUM")
     f:SetSize(GetSetting("bgeRowWidth", 240), 20)
 
     f.bg = f:CreateTexture(nil, "BACKGROUND")
@@ -3610,6 +3562,36 @@ CreateMainFrame = function()
     BGE:ApplySettings()
 end
 
+-- World entry may precede the match state and the first usable score update.
+-- A new countdown or preparation transition replaces the previous retry loop.
+function BGE:StartRosterRetries()
+    if not GetSetting("bgeEnabled", true) or not IsInPVPInstance() then return end
+    if not IsScoreboardPreparation() then return end
+    local token = {}
+    self._rosterRetryToken = token
+    local attempts = 0
+    local function tryRoster()
+        if self._rosterRetryToken ~= token or not GetSetting("bgeEnabled", true) then return end
+        if not IsInPVPInstance() or not IsScoreboardPreparation() then return end
+        attempts = attempts + 1
+        self:SeedRosterFromScoreboard()
+        self:ScanNameplates()
+        self:UpdateRowVisibilities()
+        local expected = self:ResolveExpectedRows()
+        local have = self._scoreboardEnemyCount or 0
+        local specs = self._scoreboardSpecCount or 0
+        if have >= expected and specs >= expected then return end
+        if attempts == 1 or attempts % 10 == 0 then
+            DPrint("HP_STARTUP_RETRY", "startup attempt=" .. attempts
+                .. " rows=" .. have .. "/" .. expected .. " specs=" .. specs)
+        end
+        if C_Timer and C_Timer.After then
+            C_Timer.After(attempts < 10 and 0.5 or 2, tryRoster)
+        end
+    end
+    tryRoster()
+end
+
 local evt = CreateFrame("Frame")
 evt:RegisterEvent("PLAYER_LOGIN")
 evt:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -3631,6 +3613,7 @@ evt:RegisterEvent("UNIT_NAME_UPDATE")
 evt:RegisterEvent("UNIT_POWER_UPDATE")
 evt:RegisterEvent("UNIT_MAXPOWER")
 evt:RegisterEvent("UNIT_DISPLAYPOWER")
+evt:RegisterEvent("PVP_MATCH_STATE_CHANGED")
 evt:RegisterEvent("PVP_MATCH_ACTIVE")
 evt:RegisterEvent("PVP_MATCH_COMPLETE")
 evt:RegisterEvent("UPDATE_BATTLEFIELD_SCORE")
@@ -3641,6 +3624,11 @@ pcall(function() evt:RegisterEvent("UNIT_POWER_BAR_SHOW") end)
 pcall(function() evt:RegisterEvent("UNIT_POWER_BAR_HIDE") end)
 
 evt:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
+    if event == "PVP_MATCH_STATE_CHANGED" then
+        if IsScoreboardPreparation() then BGE:StartRosterRetries() end
+        return
+    end
+
     if event == "START_TIMER" then
         local pvpTimer = Enum and Enum.StartTimerType and Enum.StartTimerType.PvPBeginTimer or 0
         pvpTimer = tonumber(SafeToString(pvpTimer)) or 0
@@ -3651,7 +3639,8 @@ evt:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
         if not C_Timer or not C_Timer.After then return end
 
         local remaining = SafeNumber(arg2) or tonumber(SafeToString(arg2))
-        if not remaining then return end
+        if not remaining or remaining <= 0 then return end
+        BGE:StartRosterRetries()
 
         BGE._populateWarningToken = (BGE._populateWarningToken or 0) + 1
         local token = BGE._populateWarningToken
@@ -3678,86 +3667,23 @@ evt:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
     end
 
     if event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_JOINED_PVP_MATCH" or event == "ZONE_CHANGED_NEW_AREA" then
+        if event == "PLAYER_JOINED_PVP_MATCH" or not IsInPVPInstance() then
+            BGE._gatesOpened = false
+            BGE._rosterRetryToken = nil
+            BGE._populateWarningPrinted = false
+            BGE._scoreboardSeeded = false
+            BGE._scoreboardEnemyCount = nil
+            BGE._scoreboardRoleCount = nil
+            BGE._scoreboardSpecCount = nil
+        end
         BGE:UpdateMatchState()
         local inPvp = IsInPVPInstance()
         if inPvp or GetSetting("bgePreview", false) then
             CreateMainFrame()
         end
         BGE:ApplySettings()
-        local isStartUp = false
-        if inPvp and C_PvP and C_PvP.GetActiveMatchState and Enum and Enum.PvPMatchState then
-            local ok, state = pcall(C_PvP.GetActiveMatchState)
-            isStartUp = ok and state == Enum.PvPMatchState.StartUp
-        end
-
-        if isStartUp then
-            local attempts = 0
-
-            BGE._scoreboardSeeded = false
-            BGE._scoreboardEnemyCount = nil
-            BGE._scoreboardFriendlyCount = nil
-            BGE._scoreboardDuplicateCount = nil
-            BGE._populateWarningPrinted = false
-            BGE._populateWarningToken = (BGE._populateWarningToken or 0) + 1
-            BGE._scoreboardRoleCount = nil
-            BGE._scoreboardSpecCount = nil
-            BGE:RequestScoreboardData()
-            BGE:StartNameplateScanner()
-
-            local function TryStartupScoreboard()
-                local bge = _G.RSTATS_BGE
-                if not bge or not GetSetting("bgeEnabled", true) or not IsInPVPInstance() then return end
-
-                local stillStartUp = false
-                if C_PvP and C_PvP.GetActiveMatchState and Enum and Enum.PvPMatchState then
-                    local ok, state = pcall(C_PvP.GetActiveMatchState)
-                    stillStartUp = ok and state == Enum.PvPMatchState.StartUp
-                end
-                if not stillStartUp then return end
-
-                local expected = tonumber(bge:ResolveExpectedRows()) or 10
-                local have = tonumber(bge._scoreboardEnemyCount) or 0
-                local specs = tonumber(bge._scoreboardSpecCount) or 0
-                local specNeed = math.min(have, expected)
-
-                if have >= expected and specs >= specNeed then return end
-
-                attempts = attempts + 1
-
-                bge:UpdateMatchState()
-                bge:SeedRosterFromScoreboard()
-                bge:ScanNameplates()
-                bge:UpdateRowVisibilities()
-
-                have = tonumber(bge._scoreboardEnemyCount) or 0
-                local specs = tonumber(bge._scoreboardSpecCount) or 0
-                specNeed = math.min(have, expected)
-                local liveHP = 0
-
-                for i = 1, expected do
-                    local row = bge.rows and bge.rows[i]
-                    if row and row._hasLiveHP then
-                        liveHP = liveHP + 1
-                    end
-                end
-
-                if attempts == 1 or attempts == 10 or attempts == 20 or attempts == 30 or attempts == 40 or attempts == 50 or attempts == 60 then
-                    DPrint(
-                        "HP_STARTUP_RETRY:" .. tostring(attempts),
-                        "hp startup attempt=" .. tostring(attempts)
-                        .. " rows=" .. tostring(have) .. "/" .. tostring(expected)
-                        .. " specs=" .. tostring(specs) .. "/" .. tostring(specNeed)
-                        .. " liveHP=" .. tostring(liveHP) .. "/" .. tostring(expected)
-                    )
-                end
-
-                if (have < expected or specs < specNeed) and attempts < 60 then
-                    bge:RequestScoreboardData()
-                    C_Timer.After(0.5, TryStartupScoreboard)
-                end
-            end
-
-            C_Timer.After(1, TryStartupScoreboard)
+        if inPvp and IsScoreboardPreparation() then
+            BGE:StartRosterRetries()
         else
             BGE:SeedRosterFromScoreboard()
             BGE:ScanNameplates()
@@ -3823,6 +3749,8 @@ evt:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
     end
 
     if event == "PVP_MATCH_ACTIVE" then
+        BGE._gatesOpened = true
+        BGE._rosterRetryToken = nil
         BGE:UpdateMatchState()
         BGE:PrimeRosterSlots()
         BGE:ScanNameplates()
