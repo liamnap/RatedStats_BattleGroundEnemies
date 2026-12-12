@@ -23,8 +23,6 @@ BGE.rowByDisplayName = {}
 BGE.rowByBaseName = {}
 BGE._scoreboardSeeded = false
 BGE._scoreboardEnemyCount = nil
-BGE._scoreboardFriendlyCount = nil
-BGE._scoreboardDuplicateCount = nil
 BGE._populateWarningPrinted = false
 BGE._populateWarningToken = 0
 BGE._scoreboardSort = nil
@@ -88,6 +86,8 @@ local function SafeToString(v)
 end
 
 local function SafeNonEmptyString(v)
+    -- tostring(nil) would give every missing GUID the same literal key.
+    if type(v) == "nil" or IsSecretValue(v) then return nil end
     local s = SafeToString(v)
     if type(s) ~= "string" then return nil end
     local okLen, n = pcall(string.len, s)
@@ -1811,9 +1811,6 @@ function BGE:SeedRosterFromScoreboard()
     if not IsInPVPInstance() then return end
     if self:IsMatchStarted() then return end
 
-    self._scoreboardFriendlyCount = 0
-    self._scoreboardDuplicateCount = 0
-
     if not (_G.C_PvP and _G.C_PvP.GetScoreInfo and _G.GetNumBattlefieldScores) then return end
     if self._scoreboardReasserting then return end
 
@@ -1824,57 +1821,27 @@ function BGE:SeedRosterFromScoreboard()
     local enemyFaction = GetEnemyFactionIndex()
     if enemyFaction == nil then return end
 
-
     local okCount, count = pcall(_G.GetNumBattlefieldScores)
     count = okCount and tonumber(SafeToString(count)) or 0
     if count <= 0 then return end
 
     local enemies = {}
-    local friendlyCount = 0
-    local duplicateCount = 0
     local enemyKeys = {}
-    local friendlyKeys = {}
 
     for i = 1, count do
         local okInfo, info = pcall(_G.C_PvP.GetScoreInfo, i)
-        if okInfo and type(info) == "table" then
-            local faction = NormalizeFactionIndex(info.faction)
-
-			if faction == enemyFaction and type(info.name) ~= "nil" then
-                local keyFull, keyBase = SafeNameKeysFromRaw(info.name)
-                local key = SafeNonEmptyString(info.guid) or keyFull or keyBase
-
-                if key then
-                    if enemyKeys[key] then
-                        duplicateCount = duplicateCount + 1
-                    else
-                        enemyKeys[key] = true
-                    end
-                end
-
-				enemies[#enemies + 1] = {
-					info = info,
-					scoreIndex = i,
-				}
-            elseif faction == friendlyFaction and type(info.name) ~= "nil" then
-                friendlyCount = friendlyCount + 1
-
-                local keyFull, keyBase = SafeNameKeysFromRaw(info.name)
-                local key = SafeNonEmptyString(info.guid) or keyFull or keyBase
-
-                if key then
-                    if friendlyKeys[key] then
-                        duplicateCount = duplicateCount + 1
-                    else
-                        friendlyKeys[key] = true
-                    end
-                end
-			end
+        if okInfo and type(info) == "table"
+            and NormalizeFactionIndex(info.faction) == enemyFaction
+            and RawNameUsableForDisplay(info.name) then
+            -- Keep realm suffixes. Display-only names without a readable GUID
+            -- have no safe key, so leave those rows separate.
+            local key = SafeNonEmptyString(info.guid) or SafeNameKeysFromRaw(info.name)
+            if not key or not enemyKeys[key] then
+                if key then enemyKeys[key] = true end
+                enemies[#enemies + 1] = { info = info, scoreIndex = i }
+            end
         end
     end
-
-    self._scoreboardFriendlyCount = friendlyCount
-    self._scoreboardDuplicateCount = duplicateCount
 
     local enemyCount = #enemies
     if enemyCount <= 0 then return end
@@ -1937,16 +1904,8 @@ function BGE:CheckGatePopulateWarning()
     self:UpdateRowVisibilities()
 
     local expected = tonumber(self:ResolveExpectedRows()) or 10
-    local friendly = tonumber(self._scoreboardFriendlyCount) or 0
-
-    if friendly < expected then
-        self._populateWarningPrinted = true
-        print("|cffb69e86[Rated Stats]|r Could not populate as friendly team did not fill scoreboard.")
-        return
-    end
-
-    local have = tonumber(self._scoreboardEnemyCount) or 0
-    local duplicate = (tonumber(self._scoreboardDuplicateCount) or 0) > 0
+    -- Friendly slots can be empty even when every enemy is visible.
+    local duplicate = false
     local populated = 0
     local seenKeys = {}
 
@@ -1970,7 +1929,7 @@ function BGE:CheckGatePopulateWarning()
         end
     end
 
-    if duplicate or populated < expected or have < expected then
+    if duplicate or populated < expected then
         self._populateWarningPrinted = true
         print("|cffb69e86[Rated Stats]|r Open scoreboard to populate players.")
     end
@@ -2149,8 +2108,6 @@ end
 function BGE:ClearAllRows()
     self._scoreboardSeeded = false
     self._scoreboardEnemyCount = nil
-    self._scoreboardFriendlyCount = nil
-    self._scoreboardDuplicateCount = nil
     self._populateWarningPrinted = false
     self._populateWarningToken = (self._populateWarningToken or 0) + 1
     self._debugPrintedSpecs = nil
@@ -2168,20 +2125,25 @@ function BGE:MarkRowMappings(row)
 
     if row.guid then
         local old = self.rowByGuid[row.guid]
-        if old and old ~= row then self:ReleaseRow(old) end
+        if old and old ~= row and old.guid == row.guid then self:ReleaseRow(old) end
         self.rowByGuid[row.guid] = row
     end
 
     if row.displayName then
         local old = self.rowByDisplayName[row.displayName]
-        if old and old ~= row then self:ReleaseRow(old) end
+        if old and old ~= row and old.displayName == row.displayName then self:ReleaseRow(old) end
         self.rowByDisplayName[row.displayName] = row
     end
 
     if row.name then
         local old = self.rowByBaseName[row.name]
-        if old and old ~= row then self:ReleaseRow(old) end
-        self.rowByBaseName[row.name] = row
+        -- A short name can belong to several realms. Keep both rows and
+        -- disable short-name lookup for that name until the roster resets.
+        if old == nil or old == row then
+            self.rowByBaseName[row.name] = row
+        else
+            self.rowByBaseName[row.name] = false
+        end
     end
 end
 
@@ -2971,8 +2933,6 @@ function BGE:UpdateMatchState()
         self._matchStarted = false
         self._oorEnabled = false
         self._enteredBGAt = nil
-        self._scoreboardFriendlyCount = nil
-        self._scoreboardDuplicateCount = nil
         self._populateWarningPrinted = false
         self._populateWarningToken = (self._populateWarningToken or 0) + 1
         return
@@ -3555,7 +3515,7 @@ CreateMainFrame = function()
     local y = GetSetting("bgeY", 0)
 
     f:SetPoint(p, UIParent, rp, x, y)
-    f:SetFrameStrata("HIGH")
+    f:SetFrameStrata("MEDIUM")
     f:SetSize(GetSetting("bgeRowWidth", 240), 20)
 
     f.bg = f:CreateTexture(nil, "BACKGROUND")
@@ -3695,8 +3655,6 @@ evt:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
 
             BGE._scoreboardSeeded = false
             BGE._scoreboardEnemyCount = nil
-            BGE._scoreboardFriendlyCount = nil
-            BGE._scoreboardDuplicateCount = nil
             BGE._populateWarningPrinted = false
             BGE._populateWarningToken = (BGE._populateWarningToken or 0) + 1
             BGE._scoreboardRoleCount = nil
